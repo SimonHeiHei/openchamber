@@ -11,6 +11,7 @@ import { createRuntimeOpencodeClient } from '@/lib/opencode/client';
 import { applyGlobalSessionStatusEvent, replaceGlobalSessionStatusById } from '@/sync/global-session-status';
 import { applySessionEventToGlobalSessions } from '@/sync/session-event-router';
 import { applySessionLiveWorkEvents, resetSessionLiveWork } from '@/sync/session-live-work';
+import { applyWaitingPageEvent, resetGlobalBlockingRequests } from '@/sync/global-blocking-requests';
 import type { OpenCodeEvent } from '@opencode/client';
 import { translateWireEvent } from '@/lib/opencode/events';
 import { readGuestWorkspace, observeGuestWorkspace } from './workspace';
@@ -38,6 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   manager.disposeAll();
   resetSessionLiveWork();
+  resetGlobalBlockingRequests();
 });
 const readB = () => {
   const snapshot = readGuestWorkspace({ kind: 'sessions', projectId: 'b' }, 'board');
@@ -231,6 +233,48 @@ describe('extension workspace projection', () => {
     child.setState({ permission: {}, form: { 'b-session': [{ id: 'form', sessionID: 'b-session', title: 'Pick one', fields: [{ key: 'answer', type: 'boolean' }] }] } });
     expect(readB().sessions[0].activity).toBe('waiting-question');
     expect('messages' in readB().sessions[0]).toBe(false);
+  });
+  test('a pending awaitAnswer page reports waiting-question and publishes its settle', async () => {
+    const child = manager.ensureChild('/b-tree', { bootstrap: false });
+    applyGlobalSessionStatusEvent('/b-tree', { type: 'session.status', properties: { sessionID: 'b-session', status: { type: 'busy' } } });
+    const activity: string[] = [];
+    const stop = observeGuestWorkspace({ kind: 'sessions', projectId: 'b' }, 'board', (next) => {
+      if (next.kind === 'sessions') activity.push(next.sessions[0].activity);
+    });
+    try {
+      expect(readB().sessions[0].activity).toBe('running');
+      applyWaitingPageEvent({ type: 'openchamber.page-waiting', properties: { sessionID: 'b-session', directory: '/b-tree', page: { id: 'call_1', title: 'Pick a layout' } } }, () => null);
+      await Promise.resolve();
+      expect(readB().sessions[0].activity).toBe('waiting-question');
+      expect(activity).toEqual(['running', 'waiting-question']);
+
+      // A form and a page are the same public activity.
+      child.setState({ form: { 'b-session': [{ id: 'form', sessionID: 'b-session', title: 'Pick one', fields: [{ key: 'answer', type: 'boolean' }] }] } });
+      expect(readB().sessions[0].activity).toBe('waiting-question');
+
+      // A permission still wins over both.
+      child.setState({ permission: { 'b-session': [{ id: 'permission', sessionID: 'b-session', action: 'bash', resources: [] }] } });
+      expect(readB().sessions[0].activity).toBe('waiting-permission');
+
+      child.setState({ permission: {}, form: {} });
+      applyWaitingPageEvent({ type: 'openchamber.page-settled', properties: { sessionID: 'b-session', pageID: 'call_1' } }, () => null);
+      await Promise.resolve();
+      expect(readB().sessions[0].activity).toBe('running');
+      expect(activity.at(-1)).toBe('running');
+
+      // The settle falls back to idle as well.
+      applyGlobalSessionStatusEvent('/b-tree', { type: 'session.idle', properties: { sessionID: 'b-session' } });
+      expect(readB().sessions[0].activity).toBe('idle');
+      applyWaitingPageEvent({ type: 'openchamber.page-waiting', properties: { sessionID: 'b-session', directory: '/b-tree', page: { id: 'call_2', title: 'Pick a layout' } } }, () => null);
+      expect(readB().sessions[0].activity).toBe('waiting-question');
+      applyWaitingPageEvent({ type: 'openchamber.page-settled', properties: { sessionID: 'b-session', pageID: 'call_2' } }, () => null);
+      await Promise.resolve();
+      expect(readB().sessions[0].activity).toBe('idle');
+      expect(activity.at(-1)).toBe('idle');
+    } finally {
+      stop();
+      applyGlobalSessionStatusEvent('/b-tree', { type: 'session.idle', properties: { sessionID: 'b-session' } });
+    }
   });
   test('the running tool shows its path relative to the session, only while the session runs, and publishes', async () => {
     const wire = { id: 'evt', created: 1, location: { directory: '/b-tree' } };
